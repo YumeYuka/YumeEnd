@@ -180,30 +180,18 @@ tasks.register<Exec>("compressJavetNative") {
 **在 YumeBox 的场景下，宿主可以从自己的私有目录加载 Javet 共享库，无需给文件加上可执行权限。** 库还没下载好，或者加载失败，就先停用依赖它的功能。等库可用，再尝试加载。
 
 ```mermaid placement="top-right" actions={true}
-%%{init: {'flowchart': {'defaultRenderer': 'elk'}}}%%
+%%{init: {"flowchart":{"curve":"monotoneX","nodeSpacing":22,"rankSpacing":36,"padding":10},"themeVariables":{"fontSize":"14px","lineColor":"#8294ab"}}}%%
 flowchart LR
-    A[App 初始化] --> B[检测目标 SO]
-
-    B --> C{SO 是否存在}
-
-    C -->|是| D[加载 SO]
-    C -->|否| E[跳过加载]
-
-    D --> F{加载成功?}
-
-    F -->|是| G[初始化 Native 功能]
-    F -->|否| H[禁用相关功能]
-
-    E --> H
-
-    H --> I[等待 SO 可用条件]
-
-    I --> J{SO 是否可用}
-
-    J -->|否| I
-    J -->|是| D
-
-    G --> K[功能正常运行]
+    classDef yb-app fill:#e8f7f5,stroke:#4ba89f,color:#145c59
+    classDef yb-bridge fill:#edf2ff,stroke:#7b91dd,color:#243b82
+    classDef yb-core fill:#eaf8ef,stroke:#54a878,color:#145b35
+    classDef yb-warn fill:#fff0e8,stroke:#e3986c,color:#8a411f
+    classDef yb-note fill:#f1f4f8,stroke:#a7b5c8,color:#455468
+    A("初始化 · 检查 SO"):::yb-app -->|存在| B("加载 SO"):::yb-bridge
+    B -->|成功| C("启用 Native 功能"):::yb-core
+    A -->|缺失| D("停用相关功能"):::yb-warn
+    B -->|失败| D
+    D -.->|可用后重试| B
 ```
 
 # 资源压缩
@@ -274,24 +262,18 @@ private fun extractGeoFiles() {
 这里得回头看一眼扩展 APK 里的 adb 和 bash。它们和共享库都可以放在 `lib` 目录下，用法却不同。共享库可以交给 `System.load`，要单独启动的程序则需要可执行权限。应用自行解压后，文件未必有这个权限。所以下图里的加载流程只适用于共享库。
 
 ```mermaid placement="top-right"
-%%{init: {'flowchart': {'defaultRenderer': 'elk'}}}%%
+%%{init: {"flowchart":{"curve":"monotoneX","nodeSpacing":22,"rankSpacing":36,"padding":10},"themeVariables":{"fontSize":"14px","lineColor":"#8294ab"}}}%%
 flowchart LR
-A[App 初始化] --> B[读取压缩资源]
-
-    B --> C{资源类型}
-
-    C -->|Geo 文件| D[XZ 解压]
-    C -->|SO 文件| E[XZ 解压]
-
-    D --> F[写入宿主目录]
-    E --> F
-
-    F --> G{SO 是否存在}
-
-    G -->|是| H[System.load 加载 SO]
-    G -->|否| I[禁用相关功能]
-
-    H --> J[初始化 Native 功能]
+    classDef yb-app fill:#e8f7f5,stroke:#4ba89f,color:#145c59
+    classDef yb-bridge fill:#edf2ff,stroke:#7b91dd,color:#243b82
+    classDef yb-core fill:#eaf8ef,stroke:#54a878,color:#145b35
+    classDef yb-warn fill:#fff0e8,stroke:#e3986c,color:#8a411f
+    classDef yb-note fill:#f1f4f8,stroke:#a7b5c8,color:#455468
+    A("读取压缩资源"):::yb-app --> B("XZ 解压至私有目录"):::yb-bridge
+    B --> C("Geo 数据库"):::yb-core
+    B --> D("检查 SO"):::yb-bridge
+    D -->|存在| E("System.load<br/>初始化 Native"):::yb-core
+    D -->|缺失| F("停用相关功能"):::yb-warn
 ```
 
 ## Native 解压 Loader
@@ -332,14 +314,16 @@ FetchContent_Declare(
 打包时，YumeBox 把原来的 DEX 文件压缩后放进 `assets`，在 `classes.dex` 的位置留了一个壳。Android 先启动这个壳，壳再调用前面的 Native Loader 解压原生库和 DEX。这样，两类文件就能共用同一套解压逻辑。
 
 ```mermaid placement="top-right"
-%%{init: {'flowchart': {'defaultRenderer': 'elk'}}}%%
+%%{init: {"flowchart":{"curve":"monotoneX","nodeSpacing":22,"rankSpacing":36,"padding":10},"themeVariables":{"fontSize":"14px","lineColor":"#8294ab"}}}%%
 flowchart LR
-A[App 初始化] --> B[读取压缩资源]
-
-    B --> C{资源类型}
-
-    C -->|Java 文件| D[XZ 解压]
-    C -->|SO 文件| E[XZ 解压]
+    classDef yb-app fill:#e8f7f5,stroke:#4ba89f,color:#145c59
+    classDef yb-bridge fill:#edf2ff,stroke:#7b91dd,color:#243b82
+    classDef yb-core fill:#eaf8ef,stroke:#54a878,color:#145b35
+    classDef yb-warn fill:#fff0e8,stroke:#e3986c,color:#8a411f
+    classDef yb-note fill:#f1f4f8,stroke:#a7b5c8,color:#455468
+    A("启动应用壳"):::yb-app --> B("Native Loader · XZ 解压"):::yb-bridge
+    B --> C("应用 DEX"):::yb-core
+    B --> D("原生库 SO"):::yb-core
 ```
 
 DEX 解压好了，Android 启动的却还是壳里的 Application。怎么让原来的 Application 接手？[ApplicationBridge.java](https://github.com/YumeYucca/YumeBox/blob/9dc50efc268e4d911e4fa7a001d784a36ecaffe0/pack/src/dev/yume/loader/ApplicationBridge.java) 里的 `create` 用传入的类加载器创建原来的 Application，`replace` 再把几处指向壳的引用换回来。

@@ -1,0 +1,163 @@
+---
+title: "从切换 Mihomo 分支到切换内核"
+sidebarTitle: "多内核兼容与适配"
+image: "https://yumeyuka.moe/blog/multi-kernel/image.webp"
+icon: "layers"
+tag: "Latest"
+---
+
+<Frame>
+  <img
+    src="./image.webp"
+    noZoom={true}
+  />
+</Frame>
+
+上一篇写到，从 Mihomo Alpha 切到 Smart 分支，YumeBox 只需在下次启动时把另一份共享库的路径传给启动壳。后来接入用 Rust 写的 clash-rs，这一步照旧，连打包时用的文件名都没换。
+
+按 YumeBox 的[打包规则](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/build-logic/src/PackageApplication.kt#L178-L198)，分别构建 Mihomo Alpha 和 clash-rs，会得到这样两份文件。
+
+```text
+build/native/kernels/alpha/arm64-v8a/libmihomocore.so
+build/native/kernels/clash-rs/arm64-v8a/libmihomocore.so
+```
+
+文件名里还留着 Mihomo，负责接收配置的代码却已经搬出了 Go。现在，无论加载哪一份 `libmihomocore.so`，都是启动壳先从 App 收好配置和虚拟网卡的文件描述符，再交给选中的内核。
+
+<Card title="把 Mihomo 从 App 进程里拆出来" icon="link" horizontal href="../load-so-kernel-switch">
+</Card>
+
+## 启动内核和切换节点
+
+当初把 Mihomo 从 App 进程里拆出去，首先要解决的是重连。Root 模式下，系统回收了 App 进程，内核还在转发流量。重新打开 YumeBox，App 连回内核提供的 REST API，就能读出代理组，接着切换节点。
+
+比如在代理组里点一下节点，[接入 clash-rs 后](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/runtime/transport/src/runtime/transport/CoreController.kt#L445-L451)发出去的请求，和[原来](https://github.com/YumeYucca/YumeBox/blob/8737a36da5f9ffe5925cbc9794b64c5b008bf641/runtime/transport/src/runtime/transport/CoreController.kt#L441)一模一样。
+
+```kotlin
+request(HttpMethod.Put, "proxies", group, body = SelectBody(name)).status.isSuccess()
+```
+
+只要内核能处理 `PUT /proxies/{group}`，App 就照旧把代理组和节点名发过去。内核用 Go 还是 Rust 写，对这次点击没什么影响，也省得为切换节点再写一套 JNI 接口。
+
+REST API 得等内核跑起来才能用。启动内核靠的是上一篇提到的 PIE 启动壳。这个很小的可执行文件负责加载解压后的共享库。旧版的壳找到 `MihomoMain`，然后执行[这行代码](https://github.com/YumeYucca/YumeBox/blob/8737a36da5f9ffe5925cbc9794b64c5b008bf641/lib/native/shell/shell.c#L82)。
+
+```c
+return entry(argc, argv, find_channel());
+```
+
+前两个参数是命令行参数的个数和内容。第三个参数来自 `find_channel()`。在 VPN 模式下，它从环境变量里读出一个套接字的文件描述符（FD），内核靠这个套接字接收 App 发来的配置。
+
+## 配置发完以后，还有一条消息
+
+在 Android 上开启 VPN，`VpnService` 会先建好一张虚拟网卡，也就是 TUN。App 通过一对 Unix 域套接字，把配置分块发给内核进程。最后一块配置发完，[Kotlin 端还会再写一次](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/runtime/service/src/runtime/service/core/CoreProcess.kt#L275-L292)。
+
+```kotlin
+channel.writeMessage(END, 0, END.size, attachFd = tunFd)
+```
+
+这条消息里的 `tunFd` 是 TUN 的文件描述符。前面传给 `MihomoMain` 的那个描述符用来收消息，这次收到的描述符才用来读写虚拟网卡。
+
+旧版的 [`channel.go`](https://github.com/YumeYucca/YumeBox/blob/8737a36da5f9ffe5925cbc9794b64c5b008bf641/lib/native/go/native/channel.go#L27-L52) 把这两件事连了起来。Go 端反复调用 `recvmsg`，把收到的配置一块块拼好。等到某条消息附带了文件描述符，就知道配置收齐了，TUN 也到手了。这个套接字还得留着，稍后内核建立出站连接时，要通过它请 App 调用 `VpnService.protect()`。
+
+从 Alpha 换到 Smart，两个分支都能沿用这份 Go 代码。如果换成 clash-rs，即便它导出了同名的 `MihomoMain`，拿到的也只是一个等着它去读的套接字。还得在 Rust 里把收配置、取 TUN 和向 App 请求保护出站连接的逻辑再写一遍。
+
+配置怎么分块、哪条消息带上 TUN，都是 YumeBox 自己定的。既然换内核时这些约定都没变，接收消息的代码也可以共用。
+
+## 启动壳接手进程间通信
+
+[2026 年 12 月这次改动](https://github.com/YumeYucca/YumeBox/commit/219ebcd1ba8b7eb672524b78e22a85c1af768fd3)把 `channel.go` 里收发消息的工作移到了用 C 写的启动壳里。**启动壳和它加载的共享库在同一个进程里**，所以配置和 TUN 只需跨进程传一次。接下来，壳调用一个函数就能把它们交给内核。
+
+```mermaid actions={true}
+%%{init: {"flowchart":{"curve":"monotoneX","nodeSpacing":22,"rankSpacing":36,"padding":10},"themeVariables":{"fontSize":"14px","lineColor":"#8294ab"}}}%%
+flowchart LR
+    classDef yb-app fill:#e8f7f5,stroke:#4ba89f,color:#145c59
+    classDef yb-bridge fill:#edf2ff,stroke:#7b91dd,color:#243b82
+    classDef yb-core fill:#eaf8ef,stroke:#54a878,color:#145b35
+    classDef yb-warn fill:#fff0e8,stroke:#e3986c,color:#8a411f
+    classDef yb-note fill:#f1f4f8,stroke:#a7b5c8,color:#455468
+    A("Android App"):::yb-app <-->|socketpair| S("PIE 启动壳"):::yb-bridge
+    S <-->|KernelHost| D("适配器"):::yb-bridge
+    D --> K("内核"):::yb-core
+    A -.->|REST API · 切换节点| K
+```
+
+各个内核接收参数的方式不一样，YumeBox 给每种内核配了一段适配代码，和内核一起编译成共享库。适配器对外按 C 的调用约定导出两个函数，具体定义见 [`kernel_abi.h`](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/kernel/abi/kernel_abi.h)。这就是启动壳和共享库之间的二进制接口，Shell ABI v3。
+
+```c
+const KernelDescriptor *kernel_descriptor(void);
+int32_t kernel_run(const KernelHost *host, int32_t argc, char **argv);
+```
+
+壳先调用 `kernel_descriptor()`，核对接口版本，读出内核支持的功能。接着把[收到的配置和 TUN 描述符填进 `KernelHost`](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/kernel/shell/shell.c#L830-L851)，连同保护出站连接、查询连接归属的回调一起传给 `kernel_run()`。
+
+```c
+host.config = config;
+host.config_len = config_len;
+host.tun_fd = tun_fd;
+host.protect = context.vpn_rpc ? callback_protect : NULL;
+host.resolve_owner = context.vpn_rpc ? callback_resolve_owner : NULL;
+```
+
+这样一来，clash-rs 的适配器从 `host.config` 就能读到整份配置。至于 App 分几次发完，只有壳需要知道。接下来的工作才和具体选了哪种内核有关。
+
+## 同一个 TUN，四种接法
+
+假设同一张虚拟网卡在 App 里的文件描述符是 `87`，启动壳收到的却是 `42`。这很正常。每个进程都有自己的文件描述符表，通过 [`SCM_RIGHTS`](https://man7.org/linux/man-pages/man7/unix.7.html) 把描述符传给另一个进程，接收方拿到的编号可能不同。
+
+这点差别决定了配置要在哪儿改。Mihomo 的适配器直接把 `42` 填进 Go 结构体的 `FileDescriptor` 字段。[clash-rs 的适配器](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/kernel/adapters/clash-rs/src/lib.rs#L357-L405)则要把它写进 YAML。
+
+```rust
+tun.insert(yaml_string("device-id"), yaml_string(&format!("fd://{fd}")));
+```
+
+如果 App 提前填好 `device-id: fd://87`，到了内核进程，`87` 可能指向另一个文件。等启动壳收到了 TUN，适配器才能填上这个进程里实际可用的 `fd://42`。其他内核也有各自接管这张网卡的办法。
+
+| 内核 | 适配器拿到 TUN 后怎么交给内核 |
+| --- | --- |
+| [Mihomo](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/kernel/adapters/mihomo/native/tun.go#L35-L65) | 将 `fd` 填入 Go 结构体里的 `FileDescriptor` |
+| [clash-rs](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/kernel/adapters/clash-rs/src/lib.rs#L383-L386) | 将 `fd://42` 写入配置的 `tun.device-id` |
+| [meow-rs](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/kernel/adapters/meow-rs/src/lib.rs#L263-L269) | 调用 `set_inherited_tun_fd(fd)` |
+| [Concord](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/kernel/adapters/concord/src/lib.rs#L543-L557) | 让 Hub 接管 `fd`，再把返回的句柄交给 `tun.start` |
+
+## 从内核传回 App 的出站 socket
+
+TUN 交给内核后，浏览器打开一个网页，请求就能经由这张网卡送到内核。内核接下来要连接代理服务器。如果这条连接也让 VPN 接管了，内核就会从 TUN 里读到自己刚发出去的流量。
+
+所以，在连向代理服务器之前，内核得请 `VpnService` 让这个 socket 绕过 VPN。Mihomo 已经有 [`DefaultSocketHook`](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/kernel/adapters/mihomo/native/hooks.go#L68-L81) 可以用。接入 clash-rs 时，YumeBox 给它[补了一个保护出站 socket 的接口](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/kernel/patches/clash-rs/0001-android-socket-protector.patch)，让[适配器](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/kernel/adapters/clash-rs/src/lib.rs#L433-L442)能在这个时机调用 `host.protect(fd)`。
+
+这次传的是出站 socket 的描述符，方向和刚才传 TUN 时正好相反。启动壳通过原来那对套接字把描述符送回 App，App 调用 `VpnService.protect()`，再把结果告诉壳。每个内核都得找准调用的时机，至于怎么传描述符、怎么把回复和请求对上，几个适配器共用[壳里的这份实现](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/kernel/shell/shell.c#L556-L568)。
+
+## 切到 Concord，控制接口换了地址
+
+传递 TUN 和保护出站 socket，用的都是 App 启动子进程时创建的 `socketpair`。在界面上切换节点，走的则是开头提到的 REST API。上一篇用 Mihomo 举例，这两条通道恰好都用到了 Unix 域套接字。
+
+[Concord 的适配器](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/kernel/adapters/concord/src/lib.rs#L29-L38)只声明了本地 HTTP 控制接口。为了兼容它，YumeBox 在「IPC 优先」模式下启动 v3 内核时，[会同时准备两个地址](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/runtime/service/src/runtime/service/core/CoreProcess.kt#L121-L156)，一个是 Unix 域套接字路径，另一个是 `127.0.0.1` 上的本地端口。
+
+[启动壳根据内核声明的能力](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/kernel/shell/shell.c#L735-L754)选择地址。Mihomo 支持 Unix 域套接字，壳就优先把路径交给它。轮到 Concord，壳交给适配器的是本地 HTTP 地址和认证信息。App 启动时探测控制接口，连上以后，照旧用那条 `PUT` 请求切换节点。
+
+这时，Concord 仍然通过 `socketpair` 把需要保护的 socket 传回 App。即使控制接口换了地址，刚才传递文件描述符的代码也不用跟着改。
+
+## 让选中的内核预览节点
+
+导入订阅后，还没开启代理就能预览节点。上一篇介绍过，当时负责读取配置的是 [APK 自带的 Mihomo](https://github.com/YumeYucca/YumeBox/blob/8737a36da5f9ffe5925cbc9794b64c5b008bf641/runtime/service/src/runtime/service/core/CoreArtifacts.kt#L46-L47)。预览进程那套专用的启动参数，也由它来处理。
+
+选了 clash-rs 以后，如果还让 Mihomo 负责预览，就会有两个内核先后读取这份订阅。Mihomo 能解析的配置，到了真正启动时，clash-rs 未必能读懂。
+
+现在，预览和正式启动共用同一套选库逻辑。这个变化在 [`CoreArtifacts.kt`](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/runtime/service/src/runtime/service/core/CoreArtifacts.kt#L39-L47) 里只有一行。
+
+```diff
+- fun previewLibrary(context: Context): File = bundledLibrary(context)
++ fun previewLibrary(context: Context): File = library(context)
+```
+
+选中 clash-rs 后，预览和正式启动都会加载它。两次启动的差别，正好能从前面那条附带 TUN 的消息看出来。[预览时](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/runtime/service/src/runtime/service/core/PreviewCoreProcess.kt#L57-L86)，App 发完配置就关闭通道，不再附上 TUN。启动壳以 `preview` 模式调用适配器，适配器[禁用 TUN](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/kernel/adapters/clash-rs/src/lib.rs#L406-L417)，App 就可以查询节点列表，手机上的流量仍走原来的路径。
+
+这些适配器能接手 Android 建好的 TUN。到了 Root 模式，内核还得自己创建网卡。截至 2026 年 12 月 18 日，[Concord](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/kernel/adapters/concord/src/lib.rs#L440-L444)、[clash-rs](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/kernel/adapters/clash-rs/src/lib.rs#L446-L473) 和 [meow-rs](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/kernel/adapters/meow-rs/src/lib.rs#L219-L226) 的适配器都支持 VPN、预览和配置检查，还不能代替 Mihomo 跑 Root TUN。
+
+## 再看那两份 libmihomocore.so
+
+[YumeBox 的构建通道](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/kernel/channels.json)里，Alpha、Meta、Smart 和 eBPF 共用一份 Mihomo 适配器。Concord、clash-rs 和 meow-rs 则各有一份。打包时都沿用 `libmihomocore.so` 这个名字，加载时，[启动壳](https://github.com/YumeYucca/YumeBox/blob/3f3749062157c74bf4f94c5115ef18fb963eb7a2/kernel/shell/shell.c#L884-L924)靠导出的函数和 ABI 版本识别调用方式。遇到只提供 `MihomoMain` 的旧版内核，壳还能按上一篇的方式启动它。
+
+从 Alpha 切到 Smart，换的是同一个适配器背后的 Mihomo 分支。从 Alpha 切到 clash-rs，连适配器也一起换了。对 App 来说，两次切换都沿用原来的启动流程。
+
+当初留在独立进程里的那个壳，只负责加载共享库和调用入口。现在它还替各个内核接收配置、传递文件描述符。新内核仍然得适配自己的配置格式，接管 TUN，找准保护出站连接的时机。至于 App 怎么把虚拟网卡交给另一个进程，翻回[改造前的代码](https://github.com/YumeYucca/YumeBox/blob/8737a36da5f9ffe5925cbc9794b64c5b008bf641/runtime/service/src/runtime/service/core/CoreProcess.kt#L156)，还是那行 `attachFd = tunFd`。

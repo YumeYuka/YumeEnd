@@ -3,7 +3,6 @@ title: "把 Mihomo 从 App 进程里拆出来"
 sidebarTitle: "内核独立运行与切换"
 icon: "cpu"
 image: "https://yumeyuka.moe/blog/load-so-kernel-switch/image.webp"
-tag: "Latest"
 ---
 
 <Frame>
@@ -40,12 +39,17 @@ YumeBox 早期直接复用了 ClashMetaForAndroid（下文简称 CMFA）的 [Cor
 先看看在 Android 端点一下节点，请求要经过哪些地方。
 
 ```mermaid actions={true}
+%%{init: {"flowchart":{"curve":"monotoneX","nodeSpacing":22,"rankSpacing":36,"padding":10},"themeVariables":{"fontSize":"14px","lineColor":"#8294ab"}}}%%
 flowchart LR
-    A["Kotlin UI / Service"] --> B["JNI Bridge"]
-    B --> C["C / CGO 胶水层"]
-    C --> D["Go Core"]
-    D --> C --> B --> A
-    B -."配置、线程、异常、对象生命周期".-> E["跨语言状态耦合"]
+    classDef yb-app fill:#e8f7f5,stroke:#4ba89f,color:#145c59
+    classDef yb-bridge fill:#edf2ff,stroke:#7b91dd,color:#243b82
+    classDef yb-core fill:#eaf8ef,stroke:#54a878,color:#145b35
+    classDef yb-warn fill:#fff0e8,stroke:#e3986c,color:#8a411f
+    classDef yb-note fill:#f1f4f8,stroke:#a7b5c8,color:#455468
+    A("Kotlin UI / Service"):::yb-app <--> B("JNI Bridge"):::yb-bridge
+    B <--> C("C / CGO"):::yb-bridge
+    C <--> D("Go 内核"):::yb-core
+    B -.- E("维护配置、线程、异常<br/>和对象生命周期"):::yb-note
 ```
 
 请求从 Kotlin 经过 JNI 和 C，再经由 `CGO` 进入 Go，结果还得沿原路返回。如果要给界面增加一项内核已经支持、但 JNI 尚未暴露的功能，就得在 Go 端补上导出函数，在 `C/JNI` 层转接，最后再给 Kotlin 声明对应的方法。
@@ -75,12 +79,15 @@ flowchart LR
 假设 `su` 启动的内核还在转发流量，App 却已经丢了原来的 `Service` 绑定和 JNI 调用所需的状态。重新启动一份内核倒是容易，可正在处理连接的还是原来那一份。App 得能找到它，重新连上去。
 
 ```mermaid actions={true}
+%%{init: {"flowchart":{"curve":"monotoneX","nodeSpacing":22,"rankSpacing":36,"padding":10},"themeVariables":{"fontSize":"14px","lineColor":"#8294ab"}}}%%
 flowchart LR
-    A["App 启动 Root Service"] --> B["JNI 直接拉起核心"]
-    B --> C["核心创建 Root Tun"]
-    D["系统回收 App"] --> E["Service / JNI 状态丢失"]
-    E --> F["核心仍可能存活，但通信状态断开"]
-    F --> G["App 重启后难以恢复"]
+    classDef yb-app fill:#e8f7f5,stroke:#4ba89f,color:#145c59
+    classDef yb-bridge fill:#edf2ff,stroke:#7b91dd,color:#243b82
+    classDef yb-core fill:#eaf8ef,stroke:#54a878,color:#145b35
+    classDef yb-warn fill:#fff0e8,stroke:#e3986c,color:#8a411f
+    classDef yb-note fill:#f1f4f8,stroke:#a7b5c8,color:#455468
+    A("启动 Root Service"):::yb-app --> B("JNI 启动内核"):::yb-bridge --> C("内核创建 TUN"):::yb-core
+    D("系统回收 App"):::yb-app --> E("绑定和状态丢失"):::yb-warn --> F("内核可能仍在运行<br/>App 难以重连"):::yb-warn
 ```
 
 ## 核心与壳
@@ -148,15 +155,16 @@ channel.writeMessage(configBytes, offset, size)
 ```
 
 ```mermaid
+%%{init: {"flowchart":{"curve":"monotoneX","nodeSpacing":22,"rankSpacing":36,"padding":10},"themeVariables":{"fontSize":"14px","lineColor":"#8294ab"}}}%%
 flowchart LR
-    App["Kotlin / App"]
-    Socket["Unix socketpair"]
-    Core["Go Core"]
-
-    App -->|"配置块（多次）"| Socket
-    Socket -->|"配置数据"| Core
-    Core -.->|"owner / protect 请求"| Socket
-    Socket -.->|"Android 处理结果"| App
+    classDef yb-app fill:#e8f7f5,stroke:#4ba89f,color:#145c59
+    classDef yb-bridge fill:#edf2ff,stroke:#7b91dd,color:#243b82
+    classDef yb-core fill:#eaf8ef,stroke:#54a878,color:#145b35
+    classDef yb-warn fill:#fff0e8,stroke:#e3986c,color:#8a411f
+    classDef yb-note fill:#f1f4f8,stroke:#a7b5c8,color:#455468
+    A("App · Kotlin"):::yb-app -->|配置分块 · TUN FD| C("Go 内核"):::yb-core
+    C -->|owner / protect 请求| A
+    A -.->|Android 处理结果| C
 ```
 
 这对套接字不用监听端口，配置传完也不急着关。接下来换内核向 App 发请求。比如，某条连接属于哪个应用？又比如，内核自己连向代理服务器的 socket，能不能绕过 VPN？
