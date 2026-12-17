@@ -1,7 +1,8 @@
 ---
-title: "给代码塞点新玩具"
+title: "把 Mihomo 从 App 进程里拆出来"
+sidebarTitle: "内核独立运行与切换"
 icon: "cpu"
-image: "httsp://yumeyuka.moe/blog/load-so-kernel-switch/image.webp"
+image: "https://yumeyuka.moe/blog/load-so-kernel-switch/image.webp"
 tag: "Latest"
 ---
 
@@ -12,31 +13,31 @@ tag: "Latest"
   />
 </Frame>
 
-**_每一次探索的起点，往往都是一个「为什么」_**
+**_Root 模式下，YumeBox 的进程被系统回收了，代理还在跑。再打开 App，怎么切换节点？_**
 
 ## 前情提要
 
-接下来的内容与上一篇文章有关联，部分内容上一篇已经提到，这里不再赘述
+上一篇讲到，YumeBox 把 Mihomo 压缩进了 APK，用的时候再解压到应用私有目录。这次要让 Mihomo 脱离 App 独立运行，就得先弄清楚一件事。解压出来的文件可以加载，能不能直接执行？
 
-<Card title="让 APK 轻一点" icon="link" horizontal href="../apk-shrink">
+<Card title="YumeBox 的 APK 瘦身实践" icon="link" horizontal href="../apk-shrink">
 </Card>
 
 # 为什么要换一种方式
 
-在 YumeBox 开发初期，Core 部分代码并未独立实现，而是直接复用了 ClashMetaForAndroid 的 [Core JNI 实现](https://github.com/MetaCubeX/ClashMetaForAndroid/tree/main/core/src)。毕竟本着“**_少造轮子_**”的原则，直接复用成熟代码是开发初期较为平稳的做法
+YumeBox 早期直接复用了 ClashMetaForAndroid（下文简称 CMFA）的 [Core JNI 实现](https://github.com/MetaCubeX/ClashMetaForAndroid/tree/main/core/src)。以切换节点为例，在界面上点一下节点，Kotlin 端就通过 JNI 调用 Go 内核，通知它切换代理。
 
 <GitHub.Repo repo="YumeYucca/YumeBox" />
 
-从实际运行效果来看，这套 JNI Bridge 表现确实相当稳定；加之上游内核并未提供 Android Go mobile 绑定，CMFA Core 的 `FFI `方案可以说是最佳实践
+当时 Mihomo 上游没有提供现成的 Android gomobile 绑定。沿用 CMFA 的 FFI 方案，YumeBox 省去了自己写一套跨语言接口的工夫，这套接口用起来也一直比较稳定。
 
-但在桌面端和 Web 面板间的通信，则是选择另一种方式 [REST API](https://wiki.metacubex.one/api/)，由内核提供的 API
+有意思的是，在 Web 面板上点一下同一个节点，面板只需要向 Mihomo 的 [REST API](https://wiki.metacubex.one/api/) 发一个请求。既然内核已经提供了这个接口，Android 端能不能也这么做？
 
 <Card title="API 请求示例" icon="link" horizontal href="https://wiki.metacubex.one/api/">
 </Card>
 
 ## 换一种实现方式
 
-ClashMetaForAndroid 的这套 JNI Bridge 的 FFI 方案，虽然确实稳定可用，但在不断的迭代中，手写 JNI 的**维护成本与链路复杂度**逐渐显现出来
+先看看在 Android 端点一下节点，请求要经过哪些地方。
 
 ```mermaid actions={true}
 flowchart LR
@@ -47,24 +48,31 @@ flowchart LR
     B -."配置、线程、异常、对象生命周期".-> E["跨语言状态耦合"]
 ```
 
-Core 部分的代码占比并不小，同时存在 `CGO`  和 C 以及 JNI，但是耦合太重，如果要增加一些新的 feature 时，就要同时改动 `CGO`  `C/JNI` 和 `kotlin` 部分，太过繁琐
+请求从 Kotlin 经过 JNI 和 C，再经由 `CGO` 进入 Go，结果还得沿原路返回。如果要给界面增加一项内核已经支持、但 JNI 尚未暴露的功能，就得在 Go 端补上导出函数，在 `C/JNI` 层转接，最后再给 Kotlin 声明对应的方法。
 
-<Frame>
-  <img
-    src="./scc.webp"
-    noZoom={true}
-  />
-</Frame>
+用 `scc` 统计当时的 Core 模块，代码行数排在前三位的恰好是 Go、Kotlin 和 C。刚才切换一次节点，这三种语言写的代码就都走了一遍。
+
+| 语言 | 文件数 | 总行数 | 空行 | 注释行 | 代码行 | 复杂度 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Go | 37 | 2,366 | 527 | 67 | 1,772 | 319 |
+| Kotlin | 24 | 1,438 | 288 | 0 | 1,150 | 16 |
+| C | 5 | 829 | 236 | 0 | 593 | 39 |
+| C Header | 4 | 111 | 41 | 1 | 69 | 0 |
+| XML | 3 | 18 | 1 | 0 | 17 | 0 |
+| Prolog | 2 | 39 | 6 | 0 | 33 | 1 |
+| Autoconf | 1 | 12 | 3 | 6 | 3 | 0 |
+| CMake | 1 | 69 | 15 | 7 | 47 | 9 |
+| **合计** | **77** | **4,882** | **1,117** | **81** | **3,684** | **384** |
 
 ## Root 权限下 Tun 的运行
 
-在 Android 设备上，Mihomo 运行由 App 建立 `VPN service`路由流量，受限于 Root 权限的缺失，并不是 **Native Tun** 的实现
+在没有 Root 权限的 Android 设备上，YumeBox 通过 `VpnService` 建立 TUN 接口，再把文件描述符交给 Mihomo。设备已经有 Root 权限的话，也可以让 Mihomo 自己创建 TUN 接口。
 
-成熟的 Root 方案例如 KernelSU Magisk 等，且用户群体也不少，但是大多数都在使用 Magisk 模块的透明代理。于是开箱即用的 Tun 实现成为了目标的 feature 之一
+用 KernelSU 或 Magisk 的用户，可以安装相应的模块来实现透明代理。YumeBox 想做的是让用户直接在 App 里开启 Root TUN，之后即使系统回收了 App 进程，代理也能继续工作。
 
-但问题出现各个层面，起初的解决方案是，是由 [Libsu](https://github.com/topjohnwu/libsu) 直接创建 Root service，补齐 JNI 侧的传参即可，但新的问题接踵而至，在设计中，由 `Root `权限创建的进程或者 service 应该不跟随 App 的生命周期，换句话说就是，当 APP 被系统或者主动 kill 掉时，仍在代理流量
+最初的想法是用 [libsu](https://github.com/topjohnwu/libsu) 启动 Root Service，再给 JNI 补上创建 TUN 所需的参数。这样能把内核拉起来，可等 App 进程被回收，再打开 YumeBox，就回到了开头的问题。
 
-由 `su` 拉起的 `Root `核心，本质上应该是一个独立的守护进程：App 被系统回收以后，核心不应该立刻停止，代理流量也不应该突然中断。可如果核心完全依赖 `JNI `和绑定 `Service`，那么 `App `重启以后，之前的进程状态、控制连接和配置都很难恢复
+假设 `su` 启动的内核还在转发流量，App 却已经丢了原来的 `Service` 绑定和 JNI 调用所需的状态。重新启动一份内核倒是容易，可正在处理连接的还是原来那一份。App 得能找到它，重新连上去。
 
 ```mermaid actions={true}
 flowchart LR
@@ -77,18 +85,30 @@ flowchart LR
 
 ## 核心与壳
 
-经过研究发现，**将 Share 换成 PIE 执行**，可以解决 Core 的复用问题，将 JNI Bridge 重写实现，做一个的壳，只需要将核心部分拉起运行即可，顺带解决了 JNI 通信状态回连，由 `Unix Socket` 通信，当然，这是标准做法
+App 重新打开后，去哪儿找原来的内核？翻一下 Mihomo 的命令行帮助，可以看到这几个和控制接口有关的启动参数。
 
-<Frame>
-  <img
-    src="./ctl.webp"
-    noZoom={true}
-  />
-</Frame>
+```text
+-ext-ctl string
+      override external controller address
+-ext-ctl-pipe string
+      override external controller pipe address
+-ext-ctl-routing-mark int
+      override external controller routing mark
+-ext-ctl-tls string
+      override external controller tls address
+-ext-ctl-unix string
+      override external controller unix address
+```
 
-当然，这里会出现另一个问题：如果直接将内核打包成可执行文件，就会像上一篇文章中提到的那样——在将 lib 打包并压缩，但这里已经是 PIE 可执行文件，并不是 share 共享库。这就会导致可执行权限丢失，而且另一个问题是，在安卓上，<u>安卓 SDK 29 限制了可执行文件的运行位置：在宿主私有目录是不能直接运行可执行文件的，能运行的位置只有 APP 解压之后的 lib 目录</u>
+最后一项 `-ext-ctl-unix` 可以指定 Unix 域套接字的路径。内核在这个地址提供 REST API，App 确认原来的 Root 守护进程还在，就能沿着同一路径连回去。
 
-所以这就在打包时出现了一个问题：真正收益大小带来的主要是核心的打包，但如果核心坚持作为 PIE 可执行文件，那么后面就没有办法继续作为 load 共享库。最后确定的方向是：核心仍然编译成共享库，但不再让 Kotlin 直接加载并调用大量 Go 导出函数。新增一个很小的 PIE 启动壳，由它负责 `dlopen` 真正的 `libmihomocore.so`，再调用唯一的 `MihomoMain` 入口
+通信的问题有了着落，接下来该怎么启动这个独立进程？最直接的做法是把 Mihomo 编译成位置无关可执行文件（PIE）。可按上一篇的做法，它得先解压到应用私有目录。同一份内核还要用在没有 Root 权限的 VPN 模式下，这就遇到了 [Android 10 的执行限制](https://developer.android.com/about/versions/10/behavior-changes-10#execute-permission)。<u>在 Android 10 及以上系统上，以 API 29 或更高版本为目标的普通应用，不能直接用 execve() 执行应用主目录里的文件。</u>
+
+要是把整个内核交给系统在安装时解压，就得放弃上一篇给内核做的 `xz` 压缩。不过，需要直接执行的程序一定得包含整个内核吗？
+
+YumeBox 在安装时解压的 `lib` 目录里留了一个很小的 PIE 启动壳。占空间的 `libmihomocore.so` 仍然按原来的方式压缩，解压后由壳调用 `dlopen` 加载，再把启动参数交给 `MihomoMain`。
+
+下面用 [2026 年 8 月的实现](https://github.com/YumeYucca/YumeBox/tree/9dc50efc268e4d911e4fa7a001d784a36ecaffe0/lib/native) 说明这个过程。代码只保留了主要调用，省略了路径处理和错误检查。
 
 ```c
 // shell.c：启动壳只负责加载核心并转交入口
@@ -109,9 +129,9 @@ func MihomoMain(argc C.int, argv **C.char, channel *C.char) C.int {
 
 ## 进程间通信
 
-进程独立以后，新的问题就变成了：配置怎么给核心？VPN 建立出来的 TUN FD 怎么给核心？核心建立的出站 socket 又如何请求 Android 的 `protect()`？
+Root 模式下，内核可以自己创建 TUN。换到 VPN 模式，TUN 却是 App 里的 `VpnService` 创建的。内核已经跑到了另一个进程，怎么把配置和 TUN 的文件描述符（FD）一起交给它？等内核要建立出站连接，又怎么请 App 调用 `protect()`？
 
-最后的方案没有再设计一套复杂的 JNI 协议，而是使用 Unix 原生的 `socketpair`。启动阶段创建一对 `AF_UNIX + SOCK_SEQPACKET`，一端留在 Kotlin，另一端跟随子进程进入 Go 核心
+这时用到的是另一对 Unix 域套接字。启动 VPN 子进程前，App 通过 `socketpair` 创建一对已经连通的套接字，类型为 `AF_UNIX + SOCK_SEQPACKET`。一端留给 Kotlin，另一端由子进程继承。
 
 ```c
 int channel[2];
@@ -120,7 +140,7 @@ if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, channel) < 0) {
 }
 ```
 
-之所以选择 `SOCK_SEQPACKET`，是因为它保留了消息边界。配置可以分成多条消息发送，核心每次读取到的就是一条完整消息，不需要额外设计长度头，也不会出现 TCP 常见的粘包和半包问题
+`SOCK_SEQPACKET` 保留消息边界。App 把配置拆成多块，每次调用 `writeMessage` 发一块。只要接收缓冲区装得下这一块，内核读一次就能拿到一条完整的消息，用不着另加长度字段。[最后一条消息](https://github.com/YumeYucca/YumeBox/blob/9dc50efc268e4d911e4fa7a001d784a36ecaffe0/runtime/service/src/runtime/service/core/CoreProcess.kt)还附带了 TUN 的文件描述符。
 
 ```kotlin
 // Channel.kt：一次调用对应一条消息。
@@ -139,13 +159,15 @@ flowchart LR
     Socket -.->|"Android 处理结果"| App
 ```
 
-这条 Socket 不对外监听端口，只存在于父子进程之间。核心启动完成以后，它还会继续保留，用来处理两类 Android 才能完成的请求：查询连接属于哪个 App，以及保护核心自己的出站 socket
+这对套接字不用监听端口，配置传完也不急着关。接下来换内核向 App 发请求。比如，某条连接属于哪个应用？又比如，内核自己连向代理服务器的 socket，能不能绕过 VPN？
 
 ## Socket 保护
 
-VPN 模式下，TUN 接收设备流量并交给核心。核心随后要连接远端代理服务器。如果这个连接也被 VPN 捕获，它又会回到 TUN，核心再次读取，最后形成一个非常典型的回环
+假设浏览器正通过代理打开一个网页。浏览器的请求经由 TUN 交给 Mihomo，Mihomo 随后要连到代理服务器。如果这条新连接也被 VPN 接管，它就会回到同一个 TUN。于是 Mihomo 又读到了自己刚发出去的流量。
 
-这里不能简单地把整个 App UID 排除出 VPN，因为 App 自己的普通网络请求仍然需要经过代理。当前实现采用的是“按 socket 保护”：核心每次准备建立出站连接时，把这个 socket 的 FD 通过 `SCM_RIGHTS` 发回 App，请求 `VpnService.protect(fd)`
+把 YumeBox 的整个 UID 排除在 VPN 之外，倒是能避开这个回环。可这样一来，App 自己发起的普通请求也都绕过了代理。
+
+在这个例子里，只要让 Mihomo 连向代理服务器的那条连接绕过 VPN 就够了。于是，在 `connect` 之前，内核通过 `SCM_RIGHTS` 把这个 socket 的文件描述符传给 App。App 调用 [`VpnService.protect(fd)`](https://developer.android.com/reference/android/net/VpnService#protect(int)) 后，关掉自己收到的那份副本。保护成功后，内核就能用原来的描述符继续建立连接。
 
 ```go
 // hooks.go：在 connect 前把核心 socket 交给 Android 处理
@@ -171,49 +193,49 @@ private fun protectCoreSocket(fd: Int): String = try {
 
 ## 节点预览
 
-当然，在桌面端或者 Web 端，可以通过核心实时运行时的 API 获取当前节点列表。但如果是在 Android 端，没有一个持续运行的 Service 去把内核拉起来运行，那么节点要怎么预览呢？
+内核正在运行时，App 通过 REST API 就能拿到节点列表。可刚导入一份订阅，还没打开代理，想先看看里面有哪些节点，这个请求又该发给谁？
 
-如果不启动真正的核心进程，又想拿到节点列表，其实这个问题也很简单。简单来讲，就是再做一个壳。
+YumeBox 给预览也留了一个启动壳。点开节点列表时，[预览进程](https://github.com/YumeYucca/YumeBox/blob/9dc50efc268e4d911e4fa7a001d784a36ecaffe0/runtime/service/src/runtime/service/core/PreviewCoreProcess.kt)会用它加载内置内核，以 `preview` 模式读取配置，再通过 API 把节点列表交给 App。
 
-真正启动的时候，再把这个负责启动核心的壳替换掉；而当前用于预览的壳，只负责读取配置，然后提供一个 API 用来预览节点。它并不会真正启动核心，更不会接管实际的代理流量。
+和 VPN 模式对照着看，区别就在刚才的最后一条消息。预览只传配置，传完就关闭通道，不交出 TUN 的文件描述符。这样，列表已经能看了，手机上的流量仍然照原来的路径走。
 
 ## 内核切换
 
-这里和上一篇文章有一些关联。在上一篇文章中介绍过，共享库的 `load` 加载和可执行权限并没有直接关系。也就是说，只要共享库存放在宿主目录中，就可以正常通过 `load` 加载
+前面说到，启动壳拿到共享库的路径，调用 `dlopen` 加载，再找到 `MihomoMain`。那么，这个路径一定得指向 APK 自带的那一份内核吗？
 
-结合上面提到的方案，核心依然作为共享库打包，而不是直接作为 PIE 可执行文件。这样一来，只需要构建不同版本的内核源码，就可以在运行时切换内核
+拿 smart 分支举例。把它编译成与启动壳兼容的共享库，下载到应用私有目录。选中这个版本后，[YumeBox 会把它的路径传给启动壳](https://github.com/YumeYucca/YumeBox/blob/9dc50efc268e4d911e4fa7a001d784a36ecaffe0/runtime/service/src/runtime/service/core/CoreArtifacts.kt)。
 
-而壳层并不会影响核心的加载，因为不同内核的入口点都是一样的
+已经运行的进程仍然用着原先加载的那份库，等内核重新启动，才会用上 smart 分支。
 
-至于内核的切换方案，基本上可以直接从**云端获取**。但是 Android 端受限于共享库，而不是官方提供的可执行文件，所以我们需要单独创建一个工作流，实时同步上游源码，然后构建出对应的内核
+Mihomo 官方发布的 Android 可执行文件不能直接交给这个壳加载。为此，Kernel-Builder 用单独的工作流同步上游源码，构建出带有相应入口的共享库，供 YumeBox 下载。
 
-这也是后来 smart 分支不再单独构建，而是直接合并到主项目中，通过切换的方式使用的原因
+这样，smart 分支就不必再单独打一个 YumeBox 安装包。用同一个 App，选好要加载的内核就行了。
 
 <GitHub.Repo repo="YumeYucca/Kernel-Builder" />
 
 ## 总结
 
-这一套方案从根本上来讲，并没有对内核源码打多少补丁，仅仅修改了构建时所需要的 tag 限制，再通过一些简单的壳把真正的内核拉起来
+回到开头。重新打开 YumeBox，只要原来的 Root 守护进程还在，控制接口也能连通，App 就可以读出当前的节点列表。点一下节点，处理切换请求的还是刚才一直在转发流量的那份内核。
 
-这样也就不需要像 ClashMetaForAndroid 那样手写大量 JNI 代码和 CGO 导出
+和 Web 面板一样，App 直接调用 Mihomo 的 REST API。凡是这个接口已经提供的功能，就省去了像 CMFA 那样逐个编写 JNI 方法和 CGO 导出函数的工夫。
 
-从可持续维护的角度来看，这种方案的维护成本也比较低。因为真正需要维护的只是比较简单的壳，而不是直接通过 FFI 去修改内核源码
+Android 特有的工作仍然得做。VPN 模式下，App 负责交出 TUN、查询连接归属、保护出站 socket。Root 模式下，App 要记住守护进程的信息，重启后才能接回去。
 
-例如 FlClash 的内核并不是直接实时同步上游源码进行构建，而是在 fork 源码之后，再 Patch 到源码中创建 FFI 接口
+还有一部分工作在同步上游时才能看出来。以[当时的 FlClash](https://github.com/chen08209/FlClash/tree/62addf738a76b1a492e19af2dbabdb6d572b9e72/core) 为例，它使用了自己维护的 Clash.Meta 分支，并在 Core 模块里提供 FFI 接口。YumeBox 把加载逻辑放在壳里，也仍然有需要随上游维护的改动。
 
-**当然，在大多数情况下，我们并不希望对上游源码进行过多修改**
+**以当时的版本为例，除了调整构建标签，YumeBox 还保留了 [Android TUN 的 UID 规则等补丁](https://github.com/YumeYucca/YumeBox/tree/9dc50efc268e4d911e4fa7a001d784a36ecaffe0/.github/patches/mihomo)。**
 
-<u>所以这套方案总结下来，真正修改的部分其实只有构建限制 tag。换句话说，在尽可能不修改上游源码的情况下，实现了完整的 Root 内核进程、TUN 以及内核切换</u>
+<u>切换节点，App 给正在运行的内核发一个请求就够了。切换内核，则要等启动壳重新加载选中的共享库。</u>
 
 ## 自定义图标扩展
 
 <GitHub.Repo repo="YumeYucca/YumeBox-IconKit" />
 
-这里用到的方法也比较简单：
+内核可以单独换，应用图标呢？如果只想换一个图标，又想沿用原来的应用签名，YumeBox 提供了一个在线构建工具。
 
-1. 在文档页面创建一个组件，实时裁切用户上传的图标
-2. 将裁切后的图标中转上传到 Cloudflare S3，作为临时存储，并返回一个链接
-3. 前端指向构建仓库中的一个 Issue，并创建对应的 Issue 模板
-4. 用户原样填写这个模板，然后触发 GitHub Action
+1. 在文档页面上传图标，边裁切边预览。
+2. 页面把裁好的图标上传到 Cloudflare 的对象存储，取得临时链接。
+3. 页面用这个链接填好 Issue 模板，跳转到构建仓库。
+4. 原样提交 Issue，触发 GitHub Actions 构建带有新图标的 APK。
 
-方案的优点是：不需要更换签名，也不需要修改其他内容
+这样换图标仍然需要重新打包，不过用户不用自己改源码或更换签名。
