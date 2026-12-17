@@ -40,14 +40,6 @@
                   "blog/apk-shrink/index"
 
                 ]
-              },
-              {
-                "group": "笔记",
-                "icon": "book-open",
-                "pages": [
-                  "notes/cmake/index",
-                  "notes/llvm/index"
-                ]
               }
             ]
           }
